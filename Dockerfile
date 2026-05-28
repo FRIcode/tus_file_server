@@ -1,7 +1,9 @@
-FROM python:3.13-slim
+FROM python:3.13-slim-trixie
 
-RUN apt update -y && \
-    apt install libvips-dev ffmpeg -y
+RUN apt-get update -y && \
+    apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends libvips-dev ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 

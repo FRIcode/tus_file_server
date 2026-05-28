@@ -2,7 +2,7 @@ FROM python:3.13-slim-trixie
 
 RUN apt-get update -y && \
     apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends libvips-dev ffmpeg && \
+    apt-get install -y --no-install-recommends build-essential pkg-config libvips-dev ffmpeg && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

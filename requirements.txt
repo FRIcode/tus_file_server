@@ -1,4 +1,4 @@
-aiohttp==3.11.13
+aiohttp==3.13.5
 aiohttp-tus==1.1.0
-pyvips==2.2.3
-PyJWT[crypto]==2.10.1
+pyvips==3.1.1
+PyJWT[crypto]==2.13.0

@@ -90,6 +90,27 @@ def generate_video_thumbnail(video_path: str, output_path: str, size: int):
     ], check=True, capture_output=True)
 
 
+def fsync_file_and_dir(path: str):
+    """Make the uploaded file durable before we report the upload as complete.
+
+    The backing store (CephFS) can ack/return while the just-written data is
+    still only in the client cache, so a downstream reader gets a truncated
+    file. fsync the file's data and its parent directory entry so that
+    "upload done" — the callback and the client's final response — actually
+    means "durably written".
+    """
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    dir_fd = os.open(os.path.dirname(path) or '.', os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 async def on_upload_done(request: web.Request, resource: Resource, path: Path):
     metadata = parse_metadata(resource.metadata_header)
 
@@ -100,6 +121,10 @@ async def on_upload_done(request: web.Request, resource: Resource, path: Path):
         destination = str(destination)
         os.rename(path, destination)
         path = destination
+
+    # Durability barrier: flush the final file (and its directory entry) before
+    # the completion callback / response, so consumers never see a partial file.
+    fsync_file_and_dir(path)
 
     has_thumbnail = True
     try:

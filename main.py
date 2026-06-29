@@ -1,11 +1,13 @@
+import asyncio
 import base64
+import logging
 import os
 import subprocess
 import traceback
 from pathlib import Path
 from aiohttp.web_middlewares import Handler
 import pyvips
-from aiohttp import web, ClientSession, ClientError
+from aiohttp import web, ClientSession, ClientError, ClientTimeout
 from aiohttp.web_request import Request
 from aiohttp.web_response import Response
 from aiohttp_tus import setup_tus, constants, validators
@@ -162,17 +164,38 @@ async def on_upload_done(request: web.Request, resource: Resource, path: Path):
 
 
 async def call_callback(metadata, has_thumbnail=True):
+    """Notify the backend that an upload finished. This is the ONLY signal that
+    clears the backend's upload_task marker; if it never lands, the backend keeps
+    treating the file as an incomplete upload and eventually reclaims it. So this
+    must NOT fail silently: retry with backoff, and log loudly when it gives up.
+    """
     if not args.callback:
         return False
-    try:
-        async with ClientSession() as session:
-            async with session.post(args.callback, data={
-                **metadata,
-                'has_thumbnail': 'true' if has_thumbnail else 'false'
-            }) as resp:
-                return resp.status == 200
-    except ClientError:
-        return False
+    payload = {**metadata, 'has_thumbnail': 'true' if has_thumbnail else 'false'}
+    slot = metadata.get('slot')
+    last_error = None
+    for attempt in range(1, CALLBACK_RETRIES + 1):
+        try:
+            async with ClientSession(timeout=CALLBACK_TIMEOUT) as session:
+                async with session.post(args.callback, data=payload) as resp:
+                    if resp.status == 200:
+                        if attempt > 1:
+                            logger.info('upload callback succeeded on attempt %d (slot=%s)', attempt, slot)
+                        return True
+                    last_error = f'HTTP {resp.status}'
+                    body = (await resp.text())[:200]
+                    logger.warning('upload callback to %s returned %s (attempt %d/%d, slot=%s): %s',
+                                   args.callback, resp.status, attempt, CALLBACK_RETRIES, slot, body)
+        except (ClientError, asyncio.TimeoutError) as e:
+            last_error = f'{type(e).__name__}: {e}'
+            logger.warning('upload callback to %s failed (attempt %d/%d, slot=%s): %s',
+                           args.callback, attempt, CALLBACK_RETRIES, slot, last_error)
+        if attempt < CALLBACK_RETRIES:
+            await asyncio.sleep(CALLBACK_BACKOFF_S * attempt)
+    logger.error('upload callback to %s GAVE UP after %d attempts (%s); backend will not clear '
+                 'upload_task for slot=%s and may later reclaim the file',
+                 args.callback, CALLBACK_RETRIES, last_error, slot)
+    return False
 
 
 def request_decorator(handler: Handler):
@@ -202,6 +225,19 @@ def request_decorator(handler: Handler):
 
     return _handler
 
+
+logging.basicConfig(
+    level=os.getenv('LOG_LEVEL', 'INFO'),
+    format='%(asctime)s %(levelname)s %(name)s %(message)s',
+)
+logger = logging.getLogger('tus')
+
+# The completion callback is the only thing that clears the backend's
+# upload_task marker, so deliver it best-effort-but-loud: bounded timeout,
+# a few retries with linear backoff, and an error log if it still fails.
+CALLBACK_TIMEOUT = ClientTimeout(total=int(os.getenv('CALLBACK_TIMEOUT_S', '30')))
+CALLBACK_RETRIES = int(os.getenv('CALLBACK_RETRIES', '5'))
+CALLBACK_BACKOFF_S = float(os.getenv('CALLBACK_BACKOFF_S', '2'))
 
 app = setup_tus(
     web.Application(

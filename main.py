@@ -160,7 +160,15 @@ async def on_upload_done(request: web.Request, resource: Resource, path: Path):
 
     if args.include_hash:
         metadata['hash'] = subprocess.check_output(['cksum', path]).decode('utf-8').split(' ')[0]
-    await call_callback(metadata, has_thumbnail)
+    ok = await call_callback(metadata, has_thumbnail)
+    if not ok and REQUIRE_CALLBACK:
+        # Fail the completion so the client never treats the upload as finished
+        # when the backend was never notified. The tus library has already removed
+        # the resource, and the final PATCH now returns 502, so the client
+        # (worker/frontend) sees the upload fail and does not attach the file. The
+        # bytes remain an unreferenced upload that the backend's incomplete-upload
+        # cleanup reclaims — never a stranded file a live project points at.
+        raise web.HTTPBadGateway(text='upload completion callback failed; upload not finalized')
 
 
 async def call_callback(metadata, has_thumbnail=True):
@@ -168,9 +176,11 @@ async def call_callback(metadata, has_thumbnail=True):
     clears the backend's upload_task marker; if it never lands, the backend keeps
     treating the file as an incomplete upload and eventually reclaims it. So this
     must NOT fail silently: retry with backoff, and log loudly when it gives up.
+    Returns True if the backend acknowledged (or no callback is configured), False
+    if a configured callback could not be delivered.
     """
     if not args.callback:
-        return False
+        return True
     payload = {**metadata, 'has_thumbnail': 'true' if has_thumbnail else 'false'}
     slot = metadata.get('slot')
     last_error = None
@@ -238,6 +248,9 @@ logger = logging.getLogger('tus')
 CALLBACK_TIMEOUT = ClientTimeout(total=int(os.getenv('CALLBACK_TIMEOUT_S', '30')))
 CALLBACK_RETRIES = int(os.getenv('CALLBACK_RETRIES', '5'))
 CALLBACK_BACKOFF_S = float(os.getenv('CALLBACK_BACKOFF_S', '2'))
+# Fail the upload (502) when a configured completion callback can't be delivered,
+# so a finished upload is never reported as complete without the backend knowing.
+REQUIRE_CALLBACK = os.getenv('REQUIRE_CALLBACK', '1').lower() not in ('0', 'false', 'no')
 
 app = setup_tus(
     web.Application(

@@ -2,11 +2,10 @@ import asyncio
 import base64
 import logging
 import os
-import subprocess
+import sys
 import traceback
 from pathlib import Path
 from aiohttp.web_middlewares import Handler
-import pyvips
 from aiohttp import web, ClientSession, ClientError, ClientTimeout
 from aiohttp.web_request import Request
 from aiohttp.web_response import Response
@@ -59,37 +58,63 @@ def parse_metadata(metadata: str):
     return jwt_metadata
 
 
-def is_video_file(file_path: str) -> bool:
-    """Check if file is a video using ffprobe."""
+def _remove_partial(path: str):
+    """Delete a half-written thumbnail so a killed/failed render never leaves a
+    corrupt file for the frontend to display."""
     try:
-        result = subprocess.run([
-            'ffprobe', '-v', 'error',
-            '-select_streams', 'v:0',
-            '-show_entries', 'stream=codec_type',
-            '-of', 'csv=p=0',
-            file_path
-        ], capture_output=True, text=True, timeout=10)
-        return result.stdout.strip() == 'video'
-    except (subprocess.SubprocessError, OSError):
+        os.remove(path)
+    except OSError:
+        pass
+
+
+async def make_thumbnail(src: str, dst: str, size: int) -> bool:
+    """Render a thumbnail of *src* into *dst*, fitting within *size* px.
+
+    The render runs in a short-lived worker subprocess (``thumbnailer.py``) so it
+    can be hard-killed after ``THUMBNAIL_TIMEOUT_S``. That is the whole point: the
+    old code ran the render inline in the event loop with no time bound, so a
+    single huge PDF that took minutes in libvips froze the server and every other
+    user's upload timed out. Now a pathological input costs at most the timeout
+    and is invisible to everyone else. Returns True iff a thumbnail was produced.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, THUMBNAILER, src, dst, str(size),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as e:
+        logger.warning('could not start thumbnail worker: %s', e)
         return False
 
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=THUMBNAIL_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        logger.warning('thumbnail timed out after %ss and was killed (src=%s)',
+                       THUMBNAIL_TIMEOUT_S, src)
+        _remove_partial(dst)
+        return False
 
-def generate_video_thumbnail(video_path: str, output_path: str, size: int):
-    """Generate a thumbnail from a video file using ffmpeg.
+    if proc.returncode != 0:
+        logger.info('thumbnail worker failed (rc=%s, src=%s): %s',
+                    proc.returncode, src, (stderr or b'')[:200].decode('utf-8', 'replace'))
+        _remove_partial(dst)
+        return False
+    return True
 
-    Scales to fit within size while maintaining aspect ratio (same as pyvips.thumbnail).
-    """
-    # Scale to fit within size while maintaining aspect ratio
-    # -2 ensures dimensions are divisible by 2 (required for some codecs)
-    scale_filter = f"scale=w={size}:h={size}:force_original_aspect_ratio=decrease"
-    subprocess.run([
-        'ffmpeg', '-y',
-        '-i', video_path,
-        '-ss', '00:00:01',  # Seek to 1 second
-        '-vframes', '1',
-        '-vf', scale_filter,
-        output_path
-    ], check=True, capture_output=True)
+
+async def compute_cksum(src: str):
+    """Run cksum in a subprocess so hashing a large file never blocks the loop."""
+    proc = await asyncio.create_subprocess_exec(
+        'cksum', src,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    out, _ = await proc.communicate()
+    if proc.returncode == 0 and out:
+        return out.decode('utf-8').split(' ')[0]
+    return None
 
 
 def fsync_file_and_dir(path: str):
@@ -129,37 +154,18 @@ async def on_upload_done(request: web.Request, resource: Resource, path: Path):
     fsync_file_and_dir(path)
 
     has_thumbnail = True
-    try:
-        if 'preview' in metadata:
-            preview = args.dir / metadata.get('preview')
-            preview.parent.mkdir(parents=True, exist_ok=True)
-            preview = str(preview)
-            try:
-                thumbnail: pyvips.Image = pyvips.Image.thumbnail(path, args.preview_size)
-                thumbnail.write_to_file(preview)
-            except pyvips.Error:
-                if is_video_file(path):
-                    generate_video_thumbnail(path, preview, args.preview_size)
-                else:
-                    raise
-
-        if 'preview-large' in metadata:
-            preview_large = args.dir / metadata.get('preview-large')
-            preview_large.parent.mkdir(parents=True, exist_ok=True)
-            preview_large = str(preview_large)
-            try:
-                thumbnail: pyvips.Image = pyvips.Image.thumbnail(path, args.preview_large_size)
-                thumbnail.write_to_file(preview_large)
-            except pyvips.Error:
-                if is_video_file(path):
-                    generate_video_thumbnail(path, preview_large, args.preview_large_size)
-                else:
-                    raise
-    except (pyvips.Error, subprocess.CalledProcessError):
-        has_thumbnail = False
+    for key, size in (('preview', args.preview_size), ('preview-large', args.preview_large_size)):
+        if key not in metadata:
+            continue
+        out = args.dir / metadata.get(key)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if not await make_thumbnail(path, str(out), size):
+            has_thumbnail = False
 
     if args.include_hash:
-        metadata['hash'] = subprocess.check_output(['cksum', path]).decode('utf-8').split(' ')[0]
+        file_hash = await compute_cksum(path)
+        if file_hash is not None:
+            metadata['hash'] = file_hash
     ok = await call_callback(metadata, has_thumbnail)
     if not ok and REQUIRE_CALLBACK:
         # Fail the completion so the client never treats the upload as finished
@@ -241,6 +247,13 @@ logging.basicConfig(
     format='%(asctime)s %(levelname)s %(name)s %(message)s',
 )
 logger = logging.getLogger('tus')
+
+# Thumbnail rendering runs in a worker subprocess (thumbnailer.py) that is killed
+# if it exceeds this budget, so no single upload can freeze the server. Keep it
+# small: a thumbnail should take well under a second; the default only exists to
+# bound the pathological case.
+THUMBNAIL_TIMEOUT_S = float(os.getenv('THUMBNAIL_TIMEOUT_S', '10'))
+THUMBNAILER = str(Path(__file__).resolve().with_name('thumbnailer.py'))
 
 # The completion callback is the only thing that clears the backend's
 # upload_task marker, so deliver it best-effort-but-loud: bounded timeout,

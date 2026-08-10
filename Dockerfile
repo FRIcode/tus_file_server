@@ -10,6 +10,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY main.py .
+COPY thumbnailer.py .
 
 EXPOSE 9000
 ENV CLIENT_MAX_SIZE=110000000

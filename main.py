@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import os
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -58,63 +59,48 @@ def parse_metadata(metadata: str):
     return jwt_metadata
 
 
-def _remove_partial(path: str):
-    """Delete a half-written thumbnail so a killed/failed render never leaves a
-    corrupt file for the frontend to display."""
-    try:
-        os.remove(path)
-    except OSError:
-        pass
+async def make_thumbnails(src: str, jobs: list) -> bool:
+    """Render thumbnails of *src* (``jobs`` = [(dst, max_size), ...]).
 
-
-async def make_thumbnail(src: str, dst: str, size: int) -> bool:
-    """Render a thumbnail of *src* into *dst*, fitting within *size* px.
-
-    The render runs in a short-lived worker subprocess (``thumbnailer.py``) so it
-    can be hard-killed after ``THUMBNAIL_TIMEOUT_S``. That is the whole point: the
-    old code ran the render inline in the event loop with no time bound, so a
-    single huge PDF that took minutes in libvips froze the server and every other
-    user's upload timed out. Now a pathological input costs at most the timeout
-    and is invisible to everyone else. Returns True iff a thumbnail was produced.
+    The render runs in one short-lived worker subprocess (``thumbnailer.py``) so
+    it can be hard-killed after ``THUMBNAIL_TIMEOUT_S``. That is the whole point:
+    rendering inline in the event loop with no time bound meant a single huge
+    PDF could freeze the server for minutes and every other user's upload timed
+    out. Now a pathological input costs at most the timeout and is invisible to
+    everyone else. Returns True iff every requested thumbnail was produced;
+    half-written outputs are removed so nothing serves a corrupt preview.
     """
+    argv = [sys.executable, THUMBNAILER, src]
+    for dst, size in jobs:
+        argv += [dst, str(size)]
+
     try:
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, THUMBNAILER, src, dst, str(size),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
+            *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=THUMBNAIL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            logger.warning('thumbnailing timed out after %ss and was killed (src=%s)',
+                           THUMBNAIL_TIMEOUT_S, src)
+            stderr, ok = None, False
+        else:
+            ok = proc.returncode == 0
+            if not ok:
+                logger.info('thumbnailing failed (rc=%s, src=%s): %s', proc.returncode, src,
+                            (stderr or b'')[:300].decode('utf-8', 'replace'))
     except OSError as e:
-        logger.warning('could not start thumbnail worker: %s', e)
-        return False
+        logger.warning('could not run thumbnail worker: %s', e)
+        ok = False
 
-    try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=THUMBNAIL_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        logger.warning('thumbnail timed out after %ss and was killed (src=%s)',
-                       THUMBNAIL_TIMEOUT_S, src)
-        _remove_partial(dst)
-        return False
-
-    if proc.returncode != 0:
-        logger.info('thumbnail worker failed (rc=%s, src=%s): %s',
-                    proc.returncode, src, (stderr or b'')[:200].decode('utf-8', 'replace'))
-        _remove_partial(dst)
-        return False
-    return True
-
-
-async def compute_cksum(src: str):
-    """Run cksum in a subprocess so hashing a large file never blocks the loop."""
-    proc = await asyncio.create_subprocess_exec(
-        'cksum', src,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-    )
-    out, _ = await proc.communicate()
-    if proc.returncode == 0 and out:
-        return out.decode('utf-8').split(' ')[0]
-    return None
+    if not ok:
+        for dst, _ in jobs:
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+    return ok
 
 
 def fsync_file_and_dir(path: str):
@@ -153,19 +139,16 @@ async def on_upload_done(request: web.Request, resource: Resource, path: Path):
     # the completion callback / response, so consumers never see a partial file.
     fsync_file_and_dir(path)
 
-    has_thumbnail = True
+    jobs = []
     for key, size in (('preview', args.preview_size), ('preview-large', args.preview_large_size)):
-        if key not in metadata:
-            continue
-        out = args.dir / metadata.get(key)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        if not await make_thumbnail(path, str(out), size):
-            has_thumbnail = False
+        if key in metadata:
+            out = args.dir / metadata.get(key)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            jobs.append((str(out), size))
+    has_thumbnail = not jobs or await make_thumbnails(path, jobs)
 
     if args.include_hash:
-        file_hash = await compute_cksum(path)
-        if file_hash is not None:
-            metadata['hash'] = file_hash
+        metadata['hash'] = subprocess.check_output(['cksum', path]).decode('utf-8').split(' ')[0]
     ok = await call_callback(metadata, has_thumbnail)
     if not ok and REQUIRE_CALLBACK:
         # Fail the completion so the client never treats the upload as finished
